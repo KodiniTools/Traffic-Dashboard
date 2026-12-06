@@ -136,3 +136,59 @@ test('Traffic (Bytes) zählt nur menschliche Anfragen, Bot-Bytes separat', () =>
   assert.strictEqual(stats.totalBytes, 1000);
   assert.strictEqual(stats.botBytes, 12000);
 });
+
+// Bot-Schwarm: ein UA von vielen IPs, (fast) keine mit Heartbeat-/Ansichts-Meldung
+const SWARM_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36';
+const hhmm = i => `${String(8 + (i % 12)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}:00`;
+function swarmDay({ swarmIps = 25, swarmWithJs = 0, jsVisitors = 12 } = {}) {
+  const raw = [], hb = [];
+  for (let i = 0; i < swarmIps; i++) {
+    const ip = `9.1.${i}.1`;
+    raw.push(line(ip, `/seite-${i % 7}/`, 200, SWARM_UA, hhmm(i)));
+    raw.push(line(ip, '/assets/app.css', 200, SWARM_UA, hhmm(i))); // lädt Assets: Spike/Cloaked greifen nicht
+    if (i < swarmWithJs) hb.push(line(ip, '/__kt_hb?v=1&t=1', 204, SWARM_UA, hhmm(i)));
+  }
+  for (let i = 0; i < jsVisitors; i++) {
+    const ip = `9.2.${i}.1`;
+    raw.push(line(ip, '/texteditor/', 200, UA, hhmm(i)));
+    hb.push(line(ip, '/__kt_hb?v=1&t=1', 204, UA, hhmm(i)));
+  }
+  const entries = raw.map(parseLogLine);
+  entries.heartbeats = hb.map(parseLogLine);
+  return entries;
+}
+
+test('Schwarm: ein UA von vielen IPs ohne JavaScript zählt nicht als Besucher', () => {
+  const entries = swarmDay();
+  const summary = detectBehavioralBots(entries);
+  assert.strictEqual(summary.swarmIps, 25);
+  assert.deepStrictEqual(summary.swarmUserAgents, [SWARM_UA]);
+  const stats = aggregateStats(entries);
+  assert.strictEqual(stats.uniqueVisitors, 12); // nur die Besucher mit Meldung
+  assert.ok(entries.filter(e => e.userAgent === SWARM_UA).every(e => e.botName === 'swarm' && !e.isPageView));
+});
+
+test('Schwarm: IPs desselben UAs MIT Meldung zählen weiter', () => {
+  const entries = swarmDay({ swarmIps: 40, swarmWithJs: 1 }); // 39/40 = 97,5 % ohne JS
+  const summary = detectBehavioralBots(entries);
+  assert.strictEqual(summary.swarmIps, 39);
+  assert.strictEqual(aggregateStats(entries).uniqueVisitors, 12 + 1);
+});
+
+test('Schwarm: echter Browser-UA mit nennenswertem JS-Anteil bleibt unangetastet', () => {
+  const entries = swarmDay({ swarmIps: 40, swarmWithJs: 4 }); // nur 90 % ohne JS
+  assert.strictEqual(detectBehavioralBots(entries).swarmIps, 0);
+  assert.strictEqual(aggregateStats(entries).uniqueVisitors, 40 + 12);
+});
+
+test('Schwarm: unter 20 IPs pro UA wird nichts markiert', () => {
+  const entries = swarmDay({ swarmIps: 19 });
+  assert.strictEqual(detectBehavioralBots(entries).swarmIps, 0);
+});
+
+test('Schwarm: ohne aktives Heartbeat-Skript (keine Meldungen am Tag) wird nichts markiert', () => {
+  const entries = swarmDay({ jsVisitors: 0 });
+  entries.heartbeats = [];
+  assert.strictEqual(detectBehavioralBots(entries).swarmIps, 0);
+  assert.strictEqual(aggregateStats(entries).uniqueVisitors, 25);
+});

@@ -93,6 +93,24 @@ const CLOAKED_BOT_DETECTION = {
   // 'enabled: false' setzen, sonst würden echte Besucher fehlklassifiziert.
 };
 
+// Erkennung von Bot-Schwärmen ohne JavaScript ("swarm"): Ein exakter
+// Browser-User-Agent, der an einem Tag von sehr vielen verschiedenen IPs kommt,
+// von denen (fast) keine je eine Heartbeat-/Ansichts-Meldung (/__kt_hb) schickt.
+// Echte Browser führen heartbeat.js aus; bei echten Besuchern mit demselben UA
+// meldet sich deshalb immer ein deutlicher Teil. Beispiel 12/2026: "Mac OS X
+// 10_15_7 ... Chrome/153.0.0.0" von 162 IPs, davon 0 mit Meldung – der
+// Spike-Filter griff nicht, weil die Treffer über Seiten und Stunden verteilt
+// waren und teils Assets geladen wurden.
+// Markiert werden nur die IPs dieses UAs OHNE Meldung; IPs mit Meldung zählen
+// weiter. Läuft pro Zürich-Kalendertag und nur an Tagen, an denen das
+// Heartbeat-Skript nachweislich aktiv war (sonst hätte niemand eine Meldung).
+const SWARM_DETECTION = {
+  enabled: true,
+  minIps: 20,            // mind. so viele verschiedene IPs mit exakt diesem UA am Tag...
+  minNoJsShare: 0.95,    // ...davon mind. 95 % ohne jede Heartbeat-/Ansichts-Meldung
+  minJsIpsPerDay: 10     // Heartbeat gilt als aktiv, wenn so viele IPs am Tag eine Meldung schickten
+};
+
 // Heartbeat-Auswertung (echte Verweildauer)
 // Das optionale Skript tracking/heartbeat.js meldet sich in aktiven Tabs
 // regelmäßig unter diesem Pfad (Nginx antwortet mit 204, der Aufruf landet im
@@ -467,9 +485,17 @@ function getLongestSessions(sessions, limit = 15) {
 // dieselbe Zahl in jeder Ansicht.
 //
 // Verändert die übergebenen Einträge in-place. Gibt eine Zusammenfassung zurück.
-function detectBehavioralBots(entries) {
-  const summary = { flaggedRequests: 0, flaggedIps: 0, paths: [], cloakedRequests: 0, cloakedIps: 0 };
+function detectBehavioralBots(entries, heartbeats = entries.heartbeats) {
+  const summary = { flaggedRequests: 0, flaggedIps: 0, paths: [], cloakedRequests: 0, cloakedIps: 0,
+    swarmRequests: 0, swarmIps: 0, swarmUserAgents: [] };
   if (entries.length === 0) return summary;
+
+  // IPs mit Heartbeat-/Ansichts-Meldung pro Zürich-Kalendertag (Beleg für JavaScript)
+  const jsIpsByDay = {};
+  for (const hb of heartbeats || []) {
+    const day = getZurichDateString(hb.date);
+    (jsIpsByDay[day] || (jsIpsByDay[day] = new Set())).add(hb.ip);
+  }
 
   // Einträge nach Zürich-Kalendertag gruppieren
   const byDay = {};
@@ -481,6 +507,8 @@ function detectBehavioralBots(entries) {
   const flaggedIps = new Set();       // Spike-/Swarm-Angriffe
   const perPath = {};
   const cloakedIps = new Set();       // getarnte Crawler (browser-UA, keine Assets)
+  const swarmIps = new Set();         // Bot-Schwärme (ein UA, viele IPs, kein JavaScript)
+  const swarmUas = new Set();
   for (const day in byDay) {
     // Zuerst Spike-Erkennung (markiert Angriffs-Traffic), dann fängt die
     // Cloaked-Erkennung die verbleibenden getarnten Einzel-Crawler ab.
@@ -488,7 +516,10 @@ function detectBehavioralBots(entries) {
       summary.flaggedRequests += detectSpikesInWindow(byDay[day], flaggedIps, perPath);
     }
     summary.cloakedRequests += flagCloakedBots(byDay[day], cloakedIps);
+    summary.swarmRequests += flagSwarmBots(byDay[day], jsIpsByDay[day], swarmIps, swarmUas);
   }
+  summary.swarmIps = swarmIps.size;
+  summary.swarmUserAgents = [...swarmUas];
 
   summary.flaggedIps = flaggedIps.size;
   summary.cloakedIps = cloakedIps.size;
@@ -501,7 +532,52 @@ function detectBehavioralBots(entries) {
   if (summary.cloakedRequests > 0) {
     console.log(`[Cloaked-Bot-Erkennung] ${summary.cloakedRequests} Anfragen von ${summary.cloakedIps} getarnten Crawler-IPs (browser-UA, keine Asset-Loads) als Bot markiert`);
   }
+  if (summary.swarmRequests > 0) {
+    console.log(`[Schwarm-Erkennung] ${summary.swarmRequests} Anfragen von ${summary.swarmIps} IPs ohne JavaScript als Bot markiert (User-Agents: ${summary.swarmUserAgents.length})`);
+  }
   return summary;
+}
+
+// Markiert Bot-Schwärme eines Kalendertags: exakter User-Agent mit vielen IPs,
+// von denen fast keine eine Heartbeat-/Ansichts-Meldung schickt (siehe
+// SWARM_DETECTION). Setzt isBot=true (in-place) nur bei den IPs dieses UAs ohne
+// Meldung und gibt die Anzahl markierter Anfragen zurück.
+function flagSwarmBots(entries, jsIps, swarmIpsOut, swarmUasOut) {
+  const { enabled, minIps, minNoJsShare, minJsIpsPerDay } = SWARM_DETECTION;
+  if (!enabled || entries.length === 0) return 0;
+  // Ohne aktives Heartbeat-Skript (z. B. Tage vor dessen Einführung) gibt es
+  // keinen Beleg – dann nichts markieren.
+  if (!jsIps || jsIps.size < minJsIpsPerDay) return 0;
+
+  const ipsByUa = new Map();
+  for (const e of entries) {
+    if (e.isBot || !e.isPageView) continue;
+    if (!ipsByUa.has(e.userAgent)) ipsByUa.set(e.userAgent, new Set());
+    ipsByUa.get(e.userAgent).add(e.ip);
+  }
+
+  const swarmKeys = new Set(); // "ua\x00ip"
+  for (const [ua, ips] of ipsByUa) {
+    if (ips.size < minIps) continue;
+    let noJs = 0;
+    for (const ip of ips) if (!jsIps.has(ip)) noJs++;
+    if (noJs / ips.size < minNoJsShare) continue;
+    swarmUasOut.add(ua);
+    for (const ip of ips) if (!jsIps.has(ip)) swarmKeys.add(ua + '\x00' + ip);
+  }
+  if (swarmKeys.size === 0) return 0;
+
+  let flagged = 0;
+  for (const e of entries) {
+    if (e.isBot || !swarmKeys.has(e.userAgent + '\x00' + e.ip)) continue;
+    e.isBot = true;
+    e.botName = 'swarm';
+    e.isPageView = false;
+    e.isPageRequest = false;
+    swarmIpsOut.add(e.ip);
+    flagged++;
+  }
+  return flagged;
 }
 
 // Markiert getarnte Crawler eines Zeitfensters (typischerweise ein Kalendertag):
@@ -1000,7 +1076,7 @@ async function readLogFiles(daysBackOrSinceDate = 1) {
   // Verhaltensbasierte Nacherkennung über das gesamte geladene Zeitfenster.
   // Markiert getarnte Spike-/Swarm-Anfragen als Bot, bevor irgendeine
   // Auswertung sie als echte Besucher zählt.
-  entries.spikeDetection = detectBehavioralBots(entries);
+  entries.spikeDetection = detectBehavioralBots(entries, heartbeats);
   entries.heartbeats = heartbeats;
 
   return entries;
@@ -1767,7 +1843,7 @@ app.get('/api/stats/coverage', async (req, res) => {
       if (!ipEntries || ipEntries.length === 0) {
         return 'kein-request'; // Seite aus dem Browser-Cache geladen
       }
-      for (const name of ['spike', 'cloaked']) {
+      for (const name of ['spike', 'cloaked', 'swarm']) {
         if (ipEntries.some(e => e.botName === name)) return name;
       }
       const bot = ipEntries.find(e => e.isBot);

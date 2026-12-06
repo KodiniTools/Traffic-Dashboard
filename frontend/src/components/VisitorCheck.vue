@@ -9,6 +9,7 @@ const props = defineProps({
 const REASONS = {
   spike: 'als Spike gefiltert',
   cloaked: 'als getarnter Crawler gefiltert',
+  swarm: 'als Bot-Schwarm ohne JavaScript gefiltert',
   'kein-request': 'Seite aus Browser-Cache',
   'kein-seitenaufruf': 'nur Weiterleitung/Fehlerseite'
 }
